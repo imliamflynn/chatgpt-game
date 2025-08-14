@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zombie Grocery – Katana Edition</title>
+  <!-- Import map so we can use bare specifiers like "three" in a single HTML file -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.1/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.1/examples/jsm/"
+      }
+    }
+  </script>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0b0b; }
+    #ui { position: fixed; top: 0; left: 0; right: 0; padding: 8px 12px; color: #eee; font-family: system-ui, Arial, sans-serif; font-size: 14px; pointer-events: none; }
+    #crosshair { position: fixed; left: 50%; top: 50%; width: 8px; height: 8px; margin-left: -4px; margin-top: -4px; border: 2px solid rgba(255,255,255,0.9); border-radius: 50%; box-sizing: border-box; opacity: .7; pointer-events: none; }
+    #barWrap { position: fixed; top: 8px; left: 12px; width: 220px; height: 12px; border: 1px solid #999; border-radius: 6px; background: rgba(255,255,255,0.08); overflow: hidden; }
+    #hp { height: 100%; width: 100%; background: linear-gradient(90deg, #4ade80, #16a34a); }
+    #score { position: fixed; top: 8px; right: 12px; font-weight: 700; text-shadow: 0 1px 2px rgba(0,0,0,.6); }
+    #wave { position: fixed; top: 28px; right: 12px; opacity: .8; }
+    #hint { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); padding: 10px 14px; background: rgba(0,0,0,.55); color:#eee; border:1px solid rgba(255,255,255,.15); border-radius: 10px; text-align:center; pointer-events:none; }
+    #overlay { position: fixed; inset:0; display:flex; align-items:center; justify-content:center; background: radial-gradient(ellipse at center, rgba(0,0,0,.35), rgba(0,0,0,.85)); color:#fff; font-family: system-ui, Arial, sans-serif; text-align:center; }
+    #overlay.hidden{ display:none; }
+    #overlay .card{ background: rgba(0,0,0,.6); border:1px solid rgba(255,255,255,.2); padding:22px 26px; border-radius:16px; max-width:640px; }
+    #overlay h1{ margin:0 0 8px; font-size:28px; }
+    #overlay p{ margin:6px 0; opacity:.9; }
+    #overlay button{ margin-top:12px; padding:10px 16px; font-size:16px; border-radius:10px; border:0; background:#22c55e; color:#051b0b; cursor:pointer; pointer-events:auto; }
+    a{ color:#a8d1ff; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div id="barWrap"><div id="hp"></div></div>
+    <div id="score">Score: 0</div>
+    <div id="wave">Wave: 1</div>
+    <div id="crosshair"></div>
+    <div id="hint">W/A/S/D to move • Trackpad/Mouse to look • Left click: Slash • Right click: Heavy strike • Press <b>P</b> to pause</div>
+  </div>
+  <div id="overlay">
+    <div class="card">
+      <h1>Zombie Grocery: Katana Edition</h1>
+      <p id="overlayMsg">Survive waves of zombies in a late‑night supermarket. Click below to begin.</p>
+      <p><b>Controls</b>: WASD to move, trackpad/mouse to look, Left Click (slash), Right Click (heavy), P to pause.</p>
+      <button id="startBtn">Click to Enter</button>
+      <p style="margin-top:10px; font-size:12px; opacity:.8">Tip: aim the crosshair and swing when they get close. Heavy attack has a brief cooldown.</p>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+    // --- Renderer & Scene ---
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b0d10);
+    scene.fog = new THREE.Fog(0x0b0d10, 15, 75); // atmosphere
+
+    // --- Camera ---
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 500);
+    camera.position.set(0, 1.7, 5); // human eye height
+
+    // --- Pointer Lock detection & fallback ---
+    const overlay = document.getElementById('overlay');
+    const overlayMsg = document.getElementById('overlayMsg');
+    const startBtn = document.getElementById('startBtn');
+
+    // Prefer locking to the canvas element (works better across browsers)
+    const canvasEl = renderer.domElement;
+    const hasPointerLock = ('pointerLockElement' in document) && (typeof canvasEl.requestPointerLock === 'function');
+
+    let usePointerLock = hasPointerLock; // will be false in unsupported/blocked contexts
+    let gameActive = false; // unified flag for running state (works in both modes)
+    let paused = false;
+
+    // Prevent context menu on right-click (we use it for heavy attack)
+    window.addEventListener('contextmenu', e => e.preventDefault());
+
+    // Controls: either PointerLockControls or our fallback mouse-look
+    let controls = null;
+    let yaw = 0, pitch = 0; // used by fallback look
+
+    if (usePointerLock) {
+      try {
+        controls = new PointerLockControls(camera, canvasEl);
+        controls.addEventListener('lock', () => { overlay.classList.add('hidden'); gameActive = true; paused = false; });
+        controls.addEventListener('unlock', () => { overlay.classList.remove('hidden'); gameActive = false; });
+      } catch (e) {
+        // If the controls constructor complains (e.g., API not usable), gracefully fall back
+        console.warn('PointerLockControls failed, enabling fallback look.', e);
+        usePointerLock = false;
+      }
+    }
+
+    if (!usePointerLock) {
+      overlayMsg.innerHTML = 'Pointer Lock is unavailable in this browser or context (e.g., some iframes or mobile). <br><b>Fallback:</b> move your mouse to look while the game is active. Click to start.';
+      startBtn.textContent = 'Start (No Pointer Lock)';
+      // Initialize yaw/pitch from current camera orientation
+      const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+      euler.setFromQuaternion(camera.quaternion);
+      yaw = euler.y; pitch = euler.x;
+      window.addEventListener('mousemove', (e) => {
+        if (!gameActive || paused) return;
+        // movementX works without lock; it will clamp at screen edges but is acceptable as a fallback
+        yaw -= e.movementX * 0.0025;
+        pitch -= e.movementY * 0.0025;
+        const PI_2 = Math.PI / 2 - 0.01;
+        pitch = Math.max(-PI_2, Math.min(PI_2, pitch));
+        camera.rotation.set(pitch, yaw, 0, 'YXZ');
+      });
+    }
+
+    startBtn.addEventListener('click', () => {
+      if (usePointerLock) {
+        // Lock pointer on user gesture
+        controls.lock();
+      }
+      overlay.classList.add('hidden');
+      gameActive = true;
+      paused = false;
+    });
+
+    // --- Lights ---
+    const hemi = new THREE.HemisphereLight(0xbdd7ff, 0x101010, 0.7);
+    scene.add(hemi);
+
+    const dir = new THREE.DirectionalLight(0xffffff, 0.6);
+    dir.position.set(5, 10, 3);
+    dir.castShadow = true;
+    scene.add(dir);
+
+    // --- Floor (supermarket tiles) ---
+    const floorSize = 80;
+    const tile = new THREE.CanvasTexture(generateChecker(16, '#dfe4ea', '#c9d1d9'));
+    tile.wrapS = tile.wrapT = THREE.RepeatWrapping;
+    tile.repeat.set(40, 40);
+
+    const floorMat = new THREE.MeshStandardMaterial({ map: tile, roughness: 0.9, metalness: 0.0 });
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(floorSize, floorSize), floorMat);
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    // --- Grocery shelves as aisles ---
+    const shelves = [];
+    const shelfMat = new THREE.MeshStandardMaterial({ color: 0x556070, metalness: 0.1, roughness: 0.8 });
+    function addShelf(x, z, len = 24) {
+      const geom = new THREE.BoxGeometry(1.2, 2, len);
+      const mesh = new THREE.Mesh(geom, shelfMat);
+      mesh.castShadow = mesh.receiveShadow = true;
+      mesh.position.set(x, 1, z);
+      scene.add(mesh);
+      shelves.push(mesh);
+    }
+    for (let i = -3; i <= 3; i++) { if (i !== 0) addShelf(i * 4, 0, 44); }
+    addShelf(-8, -18, 16); // front counters
+    addShelf(8, -18, 16);
+
+    // --- Decorative ceiling lights ---
+    for (let i = -16; i <= 16; i += 8) {
+      const areaLight = new THREE.PointLight(0xffffff, 0.35, 22, 2);
+      areaLight.position.set(0, 6, i);
+      scene.add(areaLight);
+    }
+
+    // --- Player state ---
+    const player = { velocity: new THREE.Vector3(), speed: 6.0, hp: 100, alive: true, invuln: 0 };
+    const hpEl = document.getElementById('hp');
+    const scoreEl = document.getElementById('score');
+    const waveEl = document.getElementById('wave');
+
+    function setHP(v){
+      player.hp = Math.max(0, Math.min(100, v));
+      hpEl.style.width = player.hp + '%';
+      if (player.hp <= 0) gameOver();
+    }
+
+    // --- Katana (first‑person view model) ---
+    const katana = new THREE.Group();
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 1.2), new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.6, roughness: 0.2 }));
+    blade.position.set(0.25, -0.15, -0.6);
+    blade.rotation.y = Math.PI * 0.02;
+    const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.35, 12), new THREE.MeshStandardMaterial({ color: 0x2b2f39, roughness: 0.9 }));
+    handle.position.set(0.2, -0.35, -0.2);
+    handle.rotation.x = Math.PI / 2;
+    katana.add(handle); katana.add(blade);
+    camera.add(katana);
+    scene.add(camera);
+
+    let swingT = 0, swingAmt = 0; // sway/swing anim vars
+
+    // --- Input ---
+    const keys = { w:false, a:false, s:false, d:false };
+    window.addEventListener('keydown', (e)=>{
+      if (e.code==='KeyW') keys.w=true;
+      if (e.code==='KeyA') keys.a=true;
+      if (e.code==='KeyS') keys.s=true;
+      if (e.code==='KeyD') keys.d=true;
+      if (e.code==='KeyP') togglePause();
+    });
+    window.addEventListener('keyup', (e)=>{
+      if (e.code==='KeyW') keys.w=false;
+      if (e.code==='KeyA') keys.a=false;
+      if (e.code==='KeyS') keys.s=false;
+      if (e.code==='KeyD') keys.d=false;
+    });
+
+    // --- Combat ---
+    let canSlash = true, canHeavy = true;
+    const raycaster = new THREE.Raycaster();
+
+    window.addEventListener('mousedown', (e)=>{
+      if (!player.alive) return;
+      if (!gameActive || paused) return;
+      if (e.button === 0) lightSlash();
+      if (e.button === 2) heavyStrike();
+    });
+
+    function lightSlash(){
+      if (!canSlash) return;
+      canSlash = false; setTimeout(()=>canSlash=true, 250);
+      swingAmt = 1.0; // animate katana swing
+      doAttack(2.2, 35, 6); // range, damage, knockback
+    }
+    function heavyStrike(){
+      if (!canHeavy) return;
+      canHeavy = false; setTimeout(()=>canHeavy=true, 700);
+      swingAmt = 1.8;
+      doAttack(3.0, 65, 10);
+    }
+    function doAttack(range, dmg, kb){
+      const dirs = [0, 0.06, -0.06];
+      let hitSomething = false;
+      for (const off of dirs){
+        const dir = new THREE.Vector3(0,0,-1).applyAxisAngle(new THREE.Vector3(0,1,0), off).applyQuaternion(camera.quaternion);
+        raycaster.set(camera.position, dir);
+        const candidates = zombies.map(z=>z.mesh);
+        const intersects = raycaster.intersectObjects(candidates, false).filter(i=>i.distance <= range);
+        if (intersects.length){
+          const i = intersects[0];
+          const z = zombies.find(z=>z.mesh===i.object);
+          if (z){
+            z.hp -= dmg;
+            const push = new THREE.Vector3().subVectors(z.mesh.position, camera.position).setY(0).normalize().multiplyScalar(kb);
+            z.velocity.add(push);
+            spawnHitSpark(i.point);
+            if (z.hp <= 0) killZombie(z);
+            hitSomething = true;
+          }
+        }
+      }
+      if (!hitSomething) spawnWhoosh();
+    }
+
+    // --- Simple particles for hits ---
+    const sparks = [];
+    function spawnHitSpark(pos){
+      const geom = new THREE.SphereGeometry(0.05, 6, 6);
+      const mat = new THREE.MeshBasicMaterial({ color: 0xfff3a3 });
+      for (let i=0;i<8;i++){
+        const m = new THREE.Mesh(geom, mat.clone());
+        m.position.copy(pos);
+        scene.add(m);
+        sparks.push({ m, v: new THREE.Vector3((Math.random()-0.5)*2,(Math.random())*2,(Math.random()-0.5)*2), life: 0.4 });
+      }
+    }
+    function spawnWhoosh(){ /* visual miss cue could go here */ }
+
+    // --- Zombies ---
+    const zombies = [];
+    let score = 0, wave = 1, spawnTimer = 0, waveTimer = 0;
+
+    function spawnZombie(){
+      const body = new THREE.Group();
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.6, 0.6), new THREE.MeshStandardMaterial({ color: 0x9db2a4, roughness: 0.9 }));
+      head.position.y = 1.7;
+      const torso = new THREE.Mesh(new THREE.BoxGeometry(0.8, 1.1, 0.4), new THREE.MeshStandardMaterial({ color: 0x36475a, roughness: 1 }));
+      torso.position.y = 1.0;
+      const legs = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.8, 0.4), new THREE.MeshStandardMaterial({ color: 0x2a2f36, roughness: 1 }));
+      legs.position.y = 0.4;
+      body.add(head, torso, legs);
+
+      const rad = 28 + Math.random()*8;
+      const ang = Math.random() * Math.PI * 2;
+      body.position.set(Math.cos(ang)*rad, 0, Math.sin(ang)*rad);
+      scene.add(body);
+
+      const z = { mesh: body, hp: 100, speed: 1.0 + Math.random()*0.6 + wave*0.05, velocity: new THREE.Vector3(), radius: 0.5, biteCD: 0 };
+      zombies.push(z);
+    }
+
+    function killZombie(z){
+      score += 10;
+      scoreEl.textContent = 'Score: ' + score;
+      spawnHitSpark(z.mesh.position.clone().add(new THREE.Vector3(0,1.2,0)));
+      scene.remove(z.mesh);
+      const i = zombies.indexOf(z);
+      if (i >= 0) zombies.splice(i,1);
+    }
+
+    // --- Collision helpers ---
+    function collidesWithShelves(pos){
+      for (const s of shelves){
+        const min = new THREE.Vector3().copy(s.position).add(new THREE.Vector3(-0.6, -1, -s.geometry.parameters.depth/2));
+        const max = new THREE.Vector3().copy(s.position).add(new THREE.Vector3(0.6, 1, s.geometry.parameters.depth/2));
+        if (pos.x > min.x-0.4 && pos.x < max.x+0.4 && pos.z > min.z && pos.z < max.z) return true;
+      }
+      return false;
+    }
+
+    // --- Game loop ---
+    const clock = new THREE.Clock();
+
+    function togglePause(){
+      paused = !paused;
+      if (usePointerLock) {
+        if (paused && controls && controls.isLocked) controls.unlock();
+        if (!paused && controls && !controls.isLocked && gameActive) controls.lock();
+      }
+      overlay.classList.toggle('hidden', !paused);
+      if (paused) {
+        overlay.querySelector('h1').textContent = 'Paused';
+        startBtn.textContent = 'Resume';
+        startBtn.onclick = () => { paused = false; overlay.classList.add('hidden'); if (usePointerLock && controls && !controls.isLocked) controls.lock(); };
+      } else {
+        startBtn.textContent = 'Click to Enter';
+      }
+    }
+
+    function animate(){
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.033, clock.getDelta());
+      if (!gameActive || paused || !player.alive){
+        renderer.render(scene, camera);
+        return;
+      }
+
+      // Player movement (WASD)
+      const dir = new THREE.Vector3();
+      if (keys.w) dir.z -= 1;
+      if (keys.s) dir.z += 1;
+      if (keys.a) dir.x -= 1;
+      if (keys.d) dir.x += 1;
+      dir.normalize();
+      const move = new THREE.Vector3();
+      move.copy(dir).applyQuaternion(camera.quaternion);
+      move.y = 0;
+      move.normalize().multiplyScalar(player.speed * dt);
+
+      const nextPos = camera.position.clone().add(move);
+      if (!collidesWithShelves(nextPos)) camera.position.copy(nextPos);
+
+      // Katana sway/swing
+      swingT += dt * 10 * (1 + swingAmt);
+      const swayX = Math.sin(swingT) * 0.01 * (dir.length()>0 ? 2 : 1);
+      const swayY = Math.cos(swingT*1.7) * 0.01;
+      katana.position.set(0.02 + swayX, -0.02 + swayY, -0.08);
+      katana.rotation.set(-0.2 - swingAmt*0.25, 0.2 + swingAmt*0.1, -0.3 + swingAmt*0.2);
+      swingAmt = Math.max(0, swingAmt - dt*4);
+
+      // Update particles
+      for (let i=sparks.length-1;i>=0;i--){
+        const s = sparks[i];
+        s.life -= dt;
+        s.m.position.addScaledVector(s.v, dt);
+        s.m.material.opacity = Math.max(0, s.life*2);
+        s.m.material.transparent = true;
+        if (s.life <= 0){ scene.remove(s.m); sparks.splice(i,1); }
+      }
+
+      // Spawn logic
+      waveTimer += dt;
+      spawnTimer -= dt;
+      const desired = Math.min(6 + wave*2, 24);
+      if (zombies.length < desired && spawnTimer <= 0){
+        spawnZombie();
+        spawnTimer = Math.max(0.6 - wave*0.02, 0.15);
+      }
+      if (waveTimer > 30) { wave++; waveEl.textContent = 'Wave: ' + wave; waveTimer = 0; }
+
+      // Zombies update
+      for (const z of zombies){
+        const toPlayer = new THREE.Vector3().subVectors(camera.position, z.mesh.position);
+        toPlayer.y = 0;
+        const dist = toPlayer.length();
+        if (dist > 0.0001){
+          toPlayer.normalize();
+          z.velocity.addScaledVector(toPlayer, z.speed * dt);
+          z.velocity.multiplyScalar(0.96);
+        }
+        if (collidesWithShelves(z.mesh.position)){
+          z.velocity.add(new THREE.Vector3((Math.random()-0.5)*2,0,(Math.random()-0.5)*2));
+        }
+        z.mesh.position.addScaledVector(z.velocity, dt);
+        z.mesh.lookAt(camera.position.x, z.mesh.position.y, camera.position.z);
+
+        // Attack player
+        z.biteCD -= dt;
+        if (dist < 1.2 && z.biteCD <= 0){
+          z.biteCD = 0.8 + Math.random()*0.4;
+          if (player.invuln <= 0){
+            setHP(player.hp - (7 + Math.random()*6));
+            player.invuln = 0.4;
+          }
+        }
+      }
+
+      player.invuln = Math.max(0, player.invuln - dt);
+      renderer.render(scene, camera);
+    }
+
+    animate();
+
+    function gameOver(){
+      player.alive = false;
+      setTimeout(()=>{
+        if (usePointerLock && controls && controls.isLocked) controls.unlock();
+        overlay.classList.remove('hidden');
+        overlay.querySelector('h1').textContent = 'You were eaten. Score: ' + score;
+        overlay.querySelector('p').innerHTML = 'Click to try again.';
+        startBtn.textContent = 'Restart';
+        startBtn.onclick = () => restart();
+      }, 100);
+    }
+
+    function restart(){
+      score = 0; scoreEl.textContent = 'Score: 0';
+      wave = 1; waveEl.textContent = 'Wave: 1';
+      setHP(100); player.alive = true; player.invuln = 0;
+      for (const z of zombies) scene.remove(z.mesh);
+      zombies.length = 0;
+      overlay.classList.add('hidden');
+      gameActive = true; paused = false;
+      if (usePointerLock && controls && !controls.isLocked) controls.lock();
+    }
+
+    // --- Utilities ---
+    function generateChecker(size, c1, c2){
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      const s = canvas.width / size;
+      for (let y=0;y<size;y++){
+        for (let x=0;x<size;x++){
+          ctx.fillStyle = ((x+y)%2===0) ? c1 : c2;
+          ctx.fillRect(x*s, y*s, s, s);
+        }
+      }
+      return canvas;
+    }
+
+    window.addEventListener('resize', ()=>{
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // --- Smoke tests (kept) + added tests for pointer-lock fallback ---
+    (function runSmokeTests(){
+      try {
+        console.group('%cZombie Grocery – Smoke Tests','color:#8ef');
+        // Existing checks
+        console.assert(!!THREE.WebGLRenderer, 'THREE loaded');
+        console.assert(renderer instanceof THREE.WebGLRenderer, 'Renderer instantiated');
+        console.assert(scene.isScene, 'Scene created');
+        console.assert(camera.isPerspectiveCamera, 'Camera created');
+        console.assert(typeof collidesWithShelves === 'function' && typeof collidesWithShelves(new THREE.Vector3()) === 'boolean', 'Collision helper returns boolean');
+        // New checks
+        console.assert(typeof hasPointerLock === 'boolean' || typeof usePointerLock === 'boolean', 'Pointer lock detection defined');
+        console.assert(usePointerLock ? typeof PointerLockControls === 'function' : typeof camera.rotation.set === 'function', 'Control path valid');
+        // Move vector sanity
+        const mv = new THREE.Vector3(1,0,0).applyQuaternion(camera.quaternion); console.assert(mv.length()>0.99 && mv.length()<1.01, 'Quaternion move math sane');
+        console.groupEnd();
+      } catch (err) {
+        console.error('Smoke tests failed:', err);
+      }
+    })();
+  </script>
+</body>
+</html>
